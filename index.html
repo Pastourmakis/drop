@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Drop</title>
+<style>
+  :root { --bg:#f6f5f2; --card:#fff; --ink:#1d1d1b; --muted:#6b6a66; --line:#e3e1dc; --accent:#2f5d50; --warn:#9a3b2e; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 860px; margin: 0 auto; padding: 40px 20px 80px; }
+  h1 { font-size: 20px; margin: 0 0 4px; letter-spacing: .01em; }
+  .sub { color: var(--muted); margin: 0 0 28px; font-size: 13px; }
+  form { display:flex; gap:8px; max-width: 420px; }
+  input[type=password] { flex:1; padding:10px 12px; border:1px solid var(--line); border-radius:8px; font-size:15px; background:#fff; }
+  button { padding:9px 14px; border:1px solid var(--accent); background:var(--accent); color:#fff; border-radius:8px; font-size:14px; cursor:pointer; }
+  button.ghost { background:#fff; color:var(--accent); }
+  button:disabled { opacity:.6; cursor:default; }
+  .remember { display:flex; align-items:center; gap:6px; margin-top:10px; font-size:13px; color:var(--muted); }
+  .msg { margin-top:12px; font-size:13px; color:var(--muted); min-height:1.5em; }
+  .msg.err { color: var(--warn); }
+  .drop { background:var(--card); border:1px solid var(--line); border-radius:10px; margin:0 0 14px; }
+  .drop header { padding:12px 16px; border-bottom:1px solid var(--line); display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap; }
+  .drop header b { font-weight:600; word-break: break-word; }
+  .drop header span { color:var(--muted); font-size:12px; white-space:nowrap; }
+  .file { padding:10px 16px; border-top:1px solid var(--line); }
+  .file:first-of-type { border-top:0; }
+  .row { display:flex; align-items:center; gap:10px; }
+  .row .name { flex:1; word-break: break-all; }
+  .row .size { color:var(--muted); font-size:12px; }
+  pre { margin:10px 0 2px; padding:12px; background:#faf9f7; border:1px solid var(--line); border-radius:8px; white-space:pre-wrap; word-wrap:break-word; font:13px/1.5 ui-monospace, Consolas, monospace; max-height:70vh; overflow:auto; }
+  .empty { color:var(--muted); }
+  .bar { display:flex; justify-content:space-between; align-items:center; margin:0 0 16px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Drop</h1>
+  <p class="sub">Files and answers from Claude. Each drop is deleted automatically.</p>
+
+  <section id="lock">
+    <form id="f">
+      <input id="pw" type="password" placeholder="Password" autocomplete="current-password" autofocus>
+      <button id="go" type="submit">Open</button>
+    </form>
+    <label class="remember"><input id="rem" type="checkbox" checked> Remember on this computer</label>
+    <div id="msg" class="msg"></div>
+  </section>
+
+  <section id="list" hidden>
+    <div class="bar"><span id="built" class="sub" style="margin:0"></span><button id="lockbtn" class="ghost" type="button">Lock and forget</button></div>
+    <div id="drops"></div>
+  </section>
+</main>
+
+<script>
+(() => {
+  const TEXT = /\.(md|txt|csv|tsv|json|py|js|ts|sql|r|html?|css|xml|ya?ml|ini|sh|ps1|bat|log|tex)$/i;
+  const MIME = { pdf:'application/pdf', png:'image/png', jpg:'image/jpeg', jpeg:'image/jpeg', svg:'image/svg+xml',
+    html:'text/html', csv:'text/csv', md:'text/markdown', txt:'text/plain', json:'application/json',
+    xlsx:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    docx:'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    pptx:'application/vnd.openxmlformats-officedocument.presentationml.presentation', zip:'application/zip' };
+  const $ = id => document.getElementById(id);
+  let key = null;
+  const STORE = 'drop-key';
+  const store = {
+    get() { try { return localStorage.getItem(STORE); } catch { return null; } },
+    set(v) { try { localStorage.setItem(STORE, v); } catch {} },
+    clear() { try { localStorage.removeItem(STORE); } catch {} },
+  };
+
+  const b64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+  const get = async path => {
+    const r = await fetch(path + '?t=' + Date.now(), { cache: 'no-store' });
+    if (!r.ok) throw new Error('fetch ' + path + ' ' + r.status);
+    return r;
+  };
+  const open = async bin => {
+    const buf = new Uint8Array(await (await get('data/' + bin)).arrayBuffer());
+    return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: buf.slice(0, 12) }, key, buf.slice(12)));
+  };
+  const size = n => n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : (n / 1048576).toFixed(1) + ' MB';
+  const when = iso => new Date(iso).toLocaleString(undefined, { day:'numeric', month:'short', hour:'2-digit', minute:'2-digit' });
+  const left = iso => {
+    const h = (new Date(iso) - Date.now()) / 3600000;
+    return h <= 0 ? 'expiring now' : h < 1 ? 'deleted in under 1 h' : 'deleted in ' + Math.floor(h) + ' h';
+  };
+  const el = (tag, props = {}, kids = []) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
+
+  async function unlock(pw) {
+    const meta = await (await get('meta.json')).json();
+    const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pw), 'PBKDF2', false, ['deriveKey']);
+    key = await crypto.subtle.deriveKey({ name:'PBKDF2', salt: b64(meta.salt), iterations: meta.iterations, hash:'SHA-256' },
+      base, { name:'AES-GCM', length:256 }, true, ['decrypt']);
+    try { return JSON.parse(new TextDecoder().decode(await open('manifest.bin'))); }
+    catch (e) { key = null; throw new Error('wrong'); }
+  }
+
+  async function remembered() {
+    const raw = store.get();
+    if (!raw) return null;
+    try {
+      key = await crypto.subtle.importKey('raw', b64(raw), { name:'AES-GCM' }, true, ['decrypt']);
+      return JSON.parse(new TextDecoder().decode(await open('manifest.bin')));
+    } catch (e) { key = null; if (e.name === 'OperationError' || e.name === 'DataError') store.clear(); return null; }
+  }
+
+  const show = m => { render(m); $('lock').hidden = true; $('list').hidden = false; };
+
+  function fileRow(f) {
+    const ext = (f.name.split('.').pop() || '').toLowerCase();
+    const isText = TEXT.test(f.name);
+    const box = el('div', { className: 'file' });
+    const pre = el('pre', { hidden: true });
+    let cache = null;
+    const bytes = async () => cache || (cache = await open(f.blob));
+
+    const dl = el('button', { className: 'ghost', type: 'button', textContent: 'Download' });
+    dl.onclick = async () => {
+      dl.disabled = true;
+      try {
+        const url = URL.createObjectURL(new Blob([await bytes()], { type: MIME[ext] || 'application/octet-stream' }));
+        const a = el('a', { href: url, download: f.name.split('/').pop() });
+        document.body.append(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 10000);
+      } finally { dl.disabled = false; }
+    };
+    const kids = [el('span', { className: 'name', textContent: f.name }), el('span', { className: 'size', textContent: size(f.size) })];
+    if (isText) {
+      const view = el('button', { className: 'ghost', type: 'button', textContent: 'View' });
+      const copy = el('button', { type: 'button', textContent: 'Copy' });
+      view.onclick = async () => {
+        if (pre.hidden && !pre.textContent) pre.textContent = new TextDecoder().decode(await bytes());
+        pre.hidden = !pre.hidden; view.textContent = pre.hidden ? 'View' : 'Hide';
+      };
+      copy.onclick = async () => {
+        const text = new TextDecoder().decode(await bytes());
+        try { await navigator.clipboard.writeText(text); }
+        catch { const t = el('textarea', { value: text }); document.body.append(t); t.select(); document.execCommand('copy'); t.remove(); }
+        copy.textContent = 'Copied'; setTimeout(() => copy.textContent = 'Copy', 1500);
+      };
+      kids.push(view, copy);
+    }
+    kids.push(dl);
+    box.append(el('div', { className: 'row' }, kids), pre);
+    return box;
+  }
+
+  function render(m) {
+    $('built').textContent = 'Updated ' + when(m.built) + ' · drops are kept ' + m.keepHours + ' h';
+    const root = $('drops'); root.replaceChildren();
+    if (!m.drops.length) { root.append(el('p', { className: 'empty', textContent: 'Nothing here right now.' })); return; }
+    for (const d of m.drops) {
+      const title = d.id.replace(/^\d{8}-\d{4}_/, '').replace(/[-_]+/g, ' ');
+      root.append(el('article', { className: 'drop' }, [
+        el('header', {}, [el('b', { textContent: title || d.id }), el('span', { textContent: when(d.created) + ' · ' + left(d.expires) })]),
+        ...d.files.map(fileRow),
+      ]));
+    }
+  }
+
+  $('f').onsubmit = async e => {
+    e.preventDefault();
+    const msg = $('msg'); msg.className = 'msg'; msg.textContent = 'Opening…'; $('go').disabled = true;
+    try {
+      const m = await unlock($('pw').value);
+      $('pw').value = ''; msg.textContent = '';
+      if ($('rem').checked) {
+        const raw = new Uint8Array(await crypto.subtle.exportKey('raw', key));
+        store.set(btoa(String.fromCharCode(...raw)));
+      } else store.clear();
+      show(m);
+    } catch (err) {
+      msg.className = 'msg err';
+      msg.textContent = err.message === 'wrong' ? 'Wrong password.' : 'Could not load the drop. Try again in a minute.';
+    } finally { $('go').disabled = false; }
+  };
+  $('lockbtn').onclick = () => { key = null; store.clear(); $('drops').replaceChildren(); $('list').hidden = true; $('lock').hidden = false; $('pw').focus(); };
+  remembered().then(m => { if (m) show(m); });
+})();
+</script>
+</body>
+</html>
